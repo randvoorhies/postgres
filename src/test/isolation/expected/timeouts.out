@@ -79,3 +79,27 @@ step slto: SET lock_timeout = '10s'; SET statement_timeout = '10ms';
 step update: DELETE FROM accounts WHERE accountid = 'checking'; <waiting ...>
 step update: <... completed>
 ERROR:  canceling statement due to statement timeout
+
+starting permutation: rdtbl lto detail
+step rdtbl: SELECT * FROM accounts;
+accountid|balance
+---------+-------
+checking |    600
+savings  |    600
+(2 rows)
+
+step lto: SET lock_timeout = '10ms';
+step detail: SET application_name = 'lock_timeout_waiter';
+               WITH detail AS (
+                   SELECT lock_timeout_detail() AS d
+               )
+               SELECT d LIKE '%(public.accounts)%' AS has_relname,
+                      d ~ 'blocked by pid [0-9]+' AS has_pid,
+                      d LIKE '%application_name "lock_timeout_blocker"%' AS has_appname
+               FROM detail; <waiting ...>
+step detail: <... completed>
+has_relname|has_pid|has_appname
+-----------+-------+-----------
+t          |t      |t          
+(1 row)
+

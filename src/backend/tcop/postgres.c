@@ -3432,8 +3432,30 @@ ProcessInterrupts(void)
 
 		if (lock_timeout_occurred)
 		{
+			char   *lock_errdetail = NULL;
+			char   *lock_logdetail = NULL;
+			bool	lock_detail_available;
+
+			lock_detail_available =
+				GetAwaitedLockErrorDetails(&lock_errdetail, &lock_logdetail);
+
 			LockErrorCleanup();
-			ereport(ERROR,
+			if (lock_detail_available)
+			{
+				if (lock_logdetail != NULL)
+					ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("canceling statement due to lock timeout"),
+						 errdetail("%s", lock_errdetail),
+						 errdetail_log("%s", lock_logdetail)));
+				else
+					ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("canceling statement due to lock timeout"),
+						 errdetail("%s", lock_errdetail)));
+			}
+			else
+				ereport(ERROR,
 					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
 					 errmsg("canceling statement due to lock timeout")));
 		}

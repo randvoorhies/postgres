@@ -36,6 +36,7 @@
 #include "access/transam.h"
 #include "access/twophase.h"
 #include "access/xlogutils.h"
+#include "commands/dbcommands.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "postmaster/autovacuum.h"
@@ -50,6 +51,9 @@
 #include "storage/procsignal.h"
 #include "storage/spin.h"
 #include "storage/standby.h"
+#include "utils/backend_status.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 
@@ -88,6 +92,9 @@ static void RemoveProcFromArray(int code, Datum arg);
 static void ProcKill(int code, Datum arg);
 static void AuxiliaryProcKill(int code, Datum arg);
 static void CheckDeadLock(void);
+static char *DescribeLockTagWithNames(const LOCKTAG *tag);
+static void append_backend_identity(StringInfo buf, ProcNumber procNumber,
+                                    PGPROC *proc);
 
 
 /*
@@ -1898,7 +1905,7 @@ CheckDeadLockAlert(void)
  */
 void
 GetLockHoldersAndWaiters(LOCALLOCK *locallock, StringInfo lock_holders_sbuf,
-						 StringInfo lock_waiters_sbuf, int *lockHoldersNum)
+				 StringInfo lock_waiters_sbuf, int *lockHoldersNum)
 {
 	dlist_iter	proc_iter;
 	PROCLOCK   *curproclock;
@@ -1961,6 +1968,204 @@ GetLockHoldersAndWaiters(LOCALLOCK *locallock, StringInfo lock_holders_sbuf,
 			(*lockHoldersNum)++;
 		}
 	}
+}
+
+static char *
+DescribeLockTagWithNames(const LOCKTAG *tag)
+{
+	StringInfoData buf;
+	char	   *relname;
+	char	   *nspname = NULL;
+	char	   *quoted_relname;
+	Oid			relid;
+
+	switch ((LockTagType) tag->locktag_type)
+	{
+		case LOCKTAG_RELATION:
+		case LOCKTAG_RELATION_EXTEND:
+		case LOCKTAG_PAGE:
+		case LOCKTAG_TUPLE:
+			if (tag->locktag_field1 != InvalidOid &&
+				tag->locktag_field1 != MyDatabaseId)
+				return NULL;
+
+			relid = tag->locktag_field2;
+			if (!OidIsValid(relid))
+				return NULL;
+
+			relname = get_rel_name(relid);
+			if (relname == NULL)
+				return NULL;
+
+			initStringInfo(&buf);
+			nspname = get_namespace_name(get_rel_namespace(relid));
+			quoted_relname = quote_identifier(relname);
+			if (nspname != NULL)
+			{
+				char   *quoted_nspname = quote_identifier(nspname);
+
+				appendStringInfo(&buf, "%s.%s", quoted_nspname, quoted_relname);
+				pfree(quoted_nspname);
+			}
+			else
+				appendStringInfoString(&buf, quoted_relname);
+
+			pfree(quoted_relname);
+			pfree(relname);
+			if (nspname)
+				pfree(nspname);
+
+			if ((LockTagType) tag->locktag_type == LOCKTAG_PAGE)
+				appendStringInfo(&buf, _(" block %u"), tag->locktag_field3);
+			else if ((LockTagType) tag->locktag_type == LOCKTAG_TUPLE)
+				appendStringInfo(&buf, _(" tuple (%u,%u)"),
+						 tag->locktag_field3,
+						 tag->locktag_field4);
+
+			return buf.data;
+
+		default:
+			break;
+	}
+
+	return NULL;
+}
+
+static void
+append_backend_identity(StringInfo buf, ProcNumber procNumber, PGPROC *proc)
+{
+	if (proc != NULL && OidIsValid(proc->databaseId))
+	{
+		char   *dbname = get_database_name(proc->databaseId);
+
+		if (dbname)
+		{
+			appendStringInfo(buf, _(" db \"%s\""), dbname);
+			pfree(dbname);
+		}
+	}
+
+	if (pgstat_track_activities)
+	{
+		LocalPgBackendStatus *local_entry;
+
+		local_entry = pgstat_get_local_beentry_by_proc_number(procNumber);
+		if (local_entry != NULL)
+		{
+			const char *appname = local_entry->backendStatus.st_appname;
+
+			if (appname && appname[0] != '\0')
+				appendStringInfo(buf, _(" application_name \"%s\""), appname);
+		}
+	}
+}
+
+bool
+GetAwaitedLockErrorDetails(char **errdetail, char **logdetail)
+{
+	LOCALLOCK  *lockAwaited;
+	LOCKMODE	lockmode;
+	const char *lockmode_name;
+	StringInfoData locktagbuf;
+	char	   *friendly = NULL;
+	StringInfoData detail;
+	VirtualTransactionId *conflicts;
+	int		conflict_count = 0;
+
+	Assert(errdetail != NULL);
+	*errdetail = NULL;
+	if (logdetail)
+		*logdetail = NULL;
+
+	lockAwaited = GetAwaitedLock();
+	if (lockAwaited == NULL)
+		return false;
+
+	lockmode = lockAwaited->tag.mode;
+	lockmode_name = GetLockmodeName(lockAwaited->tag.lock.locktag_lockmethodid,
+								 lockmode);
+
+	initStringInfo(&locktagbuf);
+	DescribeLockTag(&locktagbuf, &lockAwaited->tag.lock);
+	friendly = DescribeLockTagWithNames(&lockAwaited->tag.lock);
+
+	initStringInfo(&detail);
+	if (friendly != NULL)
+	{
+		appendStringInfo(&detail,
+					   _("process %d waits for %s on %s (%s)"),
+					   MyProcPid, lockmode_name, locktagbuf.data, friendly);
+		pfree(friendly);
+	}
+	else
+		appendStringInfo(&detail,
+					   _("process %d waits for %s on %s"),
+					   MyProcPid, lockmode_name, locktagbuf.data);
+
+	conflicts = GetLockConflicts(&lockAwaited->tag.lock, lockmode,
+							  &conflict_count);
+	if (conflict_count > 0)
+	{
+		appendStringInfoString(&detail, _("; blocked by "));
+		for (int i = 0; i < conflict_count; i++)
+		{
+			PGPROC	 *proc;
+
+			if (i > 0)
+				appendStringInfoString(&detail, ", ");
+
+			proc = ProcNumberGetProc(conflicts[i].procNumber);
+			if (proc && proc->pid != 0)
+			{
+				appendStringInfo(&detail, _("pid %d"), proc->pid);
+				append_backend_identity(&detail, conflicts[i].procNumber, proc);
+			}
+			else
+				appendStringInfo(&detail,
+							_("virtual transaction %d/%u"),
+							conflicts[i].procNumber,
+							conflicts[i].localTransactionId);
+		}
+	}
+
+	if (logdetail)
+	{
+		StringInfoData holders;
+		StringInfoData waiters;
+		StringInfoData logbuf;
+		int		lockHoldersNum = 0;
+
+		initStringInfo(&holders);
+		initStringInfo(&waiters);
+
+		if (lockAwaited->lock != NULL)
+		{
+			LWLock	 *partitionLock = LockHashPartitionLock(lockAwaited->hashcode);
+
+			LWLockAcquire(partitionLock, LW_SHARED);
+			GetLockHoldersAndWaiters(lockAwaited, &holders, &waiters,
+								 &lockHoldersNum);
+			LWLockRelease(partitionLock);
+		}
+
+		initStringInfo(&logbuf);
+		appendStringInfo(&logbuf,
+					   _("Process %d waits for %s on %s"),
+					   MyProcPid, lockmode_name, locktagbuf.data);
+		if (holders.len > 0)
+			appendStringInfo(&logbuf, _(". Holders: %s"), holders.data);
+		if (waiters.len > 0)
+			appendStringInfo(&logbuf, _(". Wait queue: %s"), waiters.data);
+
+		*logdetail = logbuf.data;
+		pfree(holders.data);
+		pfree(waiters.data);
+	}
+
+	pfree(locktagbuf.data);
+	*errdetail = detail.data;
+
+	return true;
 }
 
 /*
